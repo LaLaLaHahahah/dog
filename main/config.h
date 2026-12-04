@@ -20,5 +20,8 @@
 #define HARD_MIN_US 500
 #define HARD_MAX_US 2500
 
+/* ---- 校准模式（§4.2，【建议值 30°/s】）---- */
+#define CALIB_SPEED_DEG_PER_S 30.0f
+
 /* ---- 控制周期（§8.0 既定 20ms / 50Hz）---- */
 #define CONTROL_PERIOD_MS 20

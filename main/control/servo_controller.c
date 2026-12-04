@@ -3,6 +3,7 @@
 #include "hardware/pca9685.h"
 #include <math.h>
 #include <stdbool.h>
+#include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "esp_log.h"
@@ -17,10 +18,12 @@ static float s_target[ROBOT_JOINT_COUNT];     /* 两段式第一段：上层写�
 static float s_commanded[ROBOT_JOINT_COUNT];  /* 两段式第二段：限速后的实际输出角 */
 static bool  s_enabled[ROBOT_JOINT_COUNT];
 static float s_motion_speed = 1.0f;
+static bool  s_calib_active = false;
+static uint8_t s_calib_id = 0;
 
 static SemaphoreHandle_t s_mutex = NULL;
 
-/* ---- 配置校验（§4.1 冻结规则，不满足回退默认并记日志） ---- */
+/* ---- 配置校验（§4.1 冻结规则） ---- */
 static bool config_valid(const ServoConfig *c) {
     if (c == NULL) return false;
     if (!(c->min_angle < c->max_angle)) return false;
@@ -36,29 +39,47 @@ static bool config_valid(const ServoConfig *c) {
     return true;
 }
 
-/* ---- 角度→脉宽映射（§4.1 冻结公式 M3） ---- */
-static uint16_t map_angle_to_pulse(const ServoConfig *c, float angle) {
+/* ---- 角度→脉宽映射（§4.1 冻结公式 M3）。
+ * bypass_limit：校准模式下解除逻辑域限幅，但绝对硬保护（D6）始终生效。 ---- */
+static uint16_t map_angle_to_pulse(const ServoConfig *c, float angle, bool bypass_limit) {
     float pulse_center = ((float)c->min_pulse_us + (float)c->max_pulse_us) / 2.0f;
     float us_per_deg = ((float)c->max_pulse_us - (float)c->min_pulse_us) /
                        (c->max_angle - c->min_angle);
     float a = angle;
-    if (a < c->min_angle) a = c->min_angle;   /* 逻辑域限幅 */
-    if (a > c->max_angle) a = c->max_angle;
+    if (!bypass_limit) {
+        if (a < c->min_angle) a = c->min_angle;
+        if (a > c->max_angle) a = c->max_angle;
+    }
 
     float pulse_raw = pulse_center + (float)c->direction *
                       (a - c->center_angle + c->offset) * us_per_deg;
     if (!isfinite(pulse_raw)) {
-        pulse_raw = pulse_center;              /* NaN/Inf 保护：回退中心脉宽 */
+        pulse_raw = pulse_center;
     }
-    if (pulse_raw < (float)HARD_MIN_US) pulse_raw = (float)HARD_MIN_US;  /* 绝对硬保护 D6 */
+    if (pulse_raw < (float)HARD_MIN_US) pulse_raw = (float)HARD_MIN_US;
     if (pulse_raw > (float)HARD_MAX_US) pulse_raw = (float)HARD_MAX_US;
-    return (uint16_t)(pulse_raw + 0.5f); /* 正值四舍五入，避免 lroundf 的 libm 依赖 */
+    return (uint16_t)(pulse_raw + 0.5f);
 }
 
 /* 脉宽(µs) → PCA9685 12 位计数（period = 1000000/freq µs / 4096 步） */
 static uint16_t pulse_us_to_count(uint16_t pulse_us) {
     const uint32_t period_us = 1000000UL / (uint32_t)PCA9685_PWM_FREQ;
     return (uint16_t)(((uint32_t)pulse_us * 4096UL) / period_us);
+}
+
+/* ---- 默认配置 ---- */
+void servo_get_default_config(ServoConfig *out) {
+    for (int i = 0; i < ROBOT_JOINT_COUNT; i++) {
+        out[i].channel = (uint8_t)i;
+        out[i].center_angle = 90.0f;
+        out[i].offset = 0.0f;
+        out[i].direction = 1;
+        out[i].min_angle = 0.0f;
+        out[i].max_angle = 180.0f;
+        out[i].max_speed = 180.0f;
+        out[i].min_pulse_us = 500;
+        out[i].max_pulse_us = 2500;
+    }
 }
 
 /* ---- 初始化 ---- */
@@ -79,10 +100,11 @@ esp_err_t servo_init(const ServoConfig *cfg) {
     }
 
     s_motion_speed = 1.0f;
+    s_calib_active = false;
     for (int i = 0; i < ROBOT_JOINT_COUNT; i++) {
         s_target[i] = s_cfg[i].center_angle;
         s_commanded[i] = s_cfg[i].center_angle;
-        s_enabled[i] = false;   /* 上电先失能，boot 完成后使能 */
+        s_enabled[i] = false;
     }
 
     if (s_mutex == NULL) {
@@ -142,6 +164,7 @@ esp_err_t servo_get_current(uint8_t id, float *out) {
     return ESP_OK;
 }
 
+/* ---- 配置读写 ---- */
 esp_err_t servo_get_config(uint8_t id, ServoConfig *out) {
     if (id >= ROBOT_JOINT_COUNT || out == NULL) return ESP_ERR_INVALID_ARG;
     xSemaphoreTake(s_mutex, portMAX_DELAY);
@@ -150,12 +173,100 @@ esp_err_t servo_get_config(uint8_t id, ServoConfig *out) {
     return ESP_OK;
 }
 
+esp_err_t servo_set_config(uint8_t id, const ServoConfig *cfg) {
+    if (id >= ROBOT_JOINT_COUNT || cfg == NULL) return ESP_ERR_INVALID_ARG;
+    if (!config_valid(cfg)) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    s_cfg[id] = *cfg;
+    xSemaphoreGive(s_mutex);
+    return ESP_OK;
+}
+
+esp_err_t servo_get_all_config(ServoConfig *out) {
+    if (out == NULL) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    memcpy(out, s_cfg, sizeof(s_cfg));
+    xSemaphoreGive(s_mutex);
+    return ESP_OK;
+}
+
+esp_err_t servo_set_all_config(const ServoConfig *cfg) {
+    if (cfg == NULL) return ESP_ERR_INVALID_ARG;
+    for (int i = 0; i < ROBOT_JOINT_COUNT; i++) {
+        if (!config_valid(&cfg[i])) return ESP_ERR_INVALID_ARG;
+    }
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    for (int i = 0; i < ROBOT_JOINT_COUNT; i++) {
+        s_cfg[i] = cfg[i];
+        s_target[i] = cfg[i].center_angle;    /* 配置变更 → 回中位（安全姿态） */
+        s_commanded[i] = cfg[i].center_angle;
+    }
+    xSemaphoreGive(s_mutex);
+    return ESP_OK;
+}
+
+/* ---- 速度缩放 ---- */
 esp_err_t servo_set_motion_speed(float speed) {
     if (!isfinite(speed) || speed < 0.0f || speed > 1.0f) {
         return ESP_ERR_INVALID_ARG;
     }
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     s_motion_speed = speed;
+    xSemaphoreGive(s_mutex);
+    return ESP_OK;
+}
+
+esp_err_t servo_get_motion_speed(float *out) {
+    if (out == NULL) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    *out = s_motion_speed;
+    xSemaphoreGive(s_mutex);
+    return ESP_OK;
+}
+
+/* ---- 校准模式（§4.2） ---- */
+esp_err_t servo_calib_enter(uint8_t id) {
+    if (id >= ROBOT_JOINT_COUNT) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    s_calib_active = true;
+    s_calib_id = id;
+    for (int i = 0; i < ROBOT_JOINT_COUNT; i++) {
+        if (i != id) {
+            s_target[i] = s_cfg[i].center_angle;  /* 其余保持安全姿态 */
+        }
+    }
+    xSemaphoreGive(s_mutex);
+    return ESP_OK;
+}
+
+esp_err_t servo_calib_step(uint8_t id, float deg) {
+    if (id >= ROBOT_JOINT_COUNT) return ESP_ERR_INVALID_ARG;
+    if (!isfinite(deg)) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    if (!s_calib_active || id != s_calib_id) {
+        xSemaphoreGive(s_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_target[id] += deg;
+    xSemaphoreGive(s_mutex);
+    return ESP_OK;
+}
+
+esp_err_t servo_calib_exit(void) {
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    if (s_calib_active) {
+        s_target[s_calib_id] = s_cfg[s_calib_id].center_angle;  /* 退出回安全姿态 */
+    }
+    s_calib_active = false;
+    xSemaphoreGive(s_mutex);
+    return ESP_OK;
+}
+
+esp_err_t servo_calib_state(bool *active, uint8_t *id) {
+    if (active == NULL) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    *active = s_calib_active;
+    if (id != NULL) *id = s_calib_id;
     xSemaphoreGive(s_mutex);
     return ESP_OK;
 }
@@ -167,13 +278,13 @@ void servo_tick(void) {
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     for (int i = 0; i < ROBOT_JOINT_COUNT; i++) {
         if (!s_enabled[i]) {
-            /* 失能：保持无脉冲（释放力矩） */
             pca9685_set_pwm(s_cfg[i].channel, 0, PCA9685_FULL_OFF);
             continue;
         }
 
-        /* 每 tick 增量限速：Δ ≤ max_speed × motion_speed × tick（§4.1/§8.0） */
-        float max_delta = s_cfg[i].max_speed * s_motion_speed * dt;
+        bool is_calib = s_calib_active && (i == s_calib_id);
+        float speed = is_calib ? CALIB_SPEED_DEG_PER_S : s_cfg[i].max_speed;
+        float max_delta = speed * s_motion_speed * dt;
         float delta = s_target[i] - s_commanded[i];
         if (delta > max_delta) {
             delta = max_delta;
@@ -182,8 +293,7 @@ void servo_tick(void) {
         }
         s_commanded[i] += delta;
 
-        /* 映射 + 输出 */
-        uint16_t pulse = map_angle_to_pulse(&s_cfg[i], s_commanded[i]);
+        uint16_t pulse = map_angle_to_pulse(&s_cfg[i], s_commanded[i], is_calib);
         uint16_t off_count = pulse_us_to_count(pulse);
         pca9685_set_pwm(s_cfg[i].channel, 0, off_count);
     }

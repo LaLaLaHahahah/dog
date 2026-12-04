@@ -12,6 +12,9 @@ CONFIG_FREERTOS_HZ=1000
 # 控制台走 USB Serial/JTAG（ESP32-S3 常见调试口；§4.8/H5【待确认】，若你的板子走 UART0 请删此条）
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 
+# 支持 printf 的 %f 浮点格式化（默认 newlib-nano 不含 %f，串口打印角度/配置需要）
+CONFIG_NEWLIB_NANO_FORMAT=n
+
 # PSRAM：P0 暂不启用（占用 GPIO33–37，§7.4/H15）；
 # 到 P4 表情帧缓冲需要时再打开下面三行。
 # CONFIG_SPIRAM=y

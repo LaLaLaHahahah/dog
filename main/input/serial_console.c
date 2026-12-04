@@ -1,27 +1,37 @@
 #include "serial_console.h"
 #include "servo_controller.h"
+#include "storage/robot_config.h"
 #include "config.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdbool.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-#define TAG "console"
 #define LINE_MAX 128
 #define INPUT_TASK_STACK 4096
 #define INPUT_TASK_PRIO  3
 
+static void ok(void) { printf("OK\n"); }
+static void fail(const char *why) { printf("ERR: %s\n", why); }
+
 static void print_help(void) {
     printf(
-        "commands:\n"
-        "  help                       this list\n"
-        "  set <id> <angle>           set target angle (id 0-3, deg)\n"
-        "  setall <a0> <a1> <a2> <a3> set all four in one tick\n"
-        "  enable <id> / disable <id> enable/release a servo\n"
-        "  speed <0..1>               global motion_speed (D5)\n"
-        "  sweep <id>                 demo: sweep min<->max then center\n"
-        "  status                     print commanded angles\n");
+        "commands (P1):\n"
+        "  servo <id> <angle>         0-3, deg (MANUAL)\n"
+        "  servo all <angle>          all four same angle\n"
+        "  offset <id> <deg>          set zero offset\n"
+        "  direction <id> <-1|1>      set direction\n"
+        "  limit <id> <min> <max>     set angle limits\n"
+        "  calib enter <id>           enter calib (release limits, slow)\n"
+        "  calib step <id> <deg>      step (default 1 deg)\n"
+        "  calib exit                 back to safe pose\n"
+        "  save | load | reset        config storage\n"
+        "  status | config            query state/config\n"
+        "  enable <id> | disable <id> (aux)\n"
+        "  sweep <id>                 (aux demo)\n"
+        "  speed <0..1>               (aux, motion_speed)\n");
 }
 
 static void cmd_help(int argc, char **argv) {
@@ -29,50 +39,161 @@ static void cmd_help(int argc, char **argv) {
     print_help();
 }
 
-static void cmd_set(int argc, char **argv) {
-    if (argc < 3) { printf("usage: set <id> <angle>\n"); return; }
+static void cmd_servo(int argc, char **argv) {
+    if (argc < 2) { fail("usage: servo <id> <angle> | servo all <angle>"); return; }
+
+    if (strcmp(argv[1], "all") == 0) {
+        if (argc < 3) { fail("usage: servo all <angle>"); return; }
+        float a = strtof(argv[2], NULL);
+        bool calib; uint8_t cid;
+        servo_calib_state(&calib, &cid);
+        if (calib) { fail("calib active"); return; }
+        esp_err_t e = servo_set_all(a, a, a, a);
+        e == ESP_OK ? ok() : fail("set all failed");
+        return;
+    }
+
+    if (argc < 3) { fail("usage: servo <id> <angle>"); return; }
     int id = atoi(argv[1]);
     float a = strtof(argv[2], NULL);
-    esp_err_t err = servo_set_angle((uint8_t)id, a);
-    if (err != ESP_OK) printf("set failed: %s\n", esp_err_to_name(err));
-    else printf("ok: servo %d -> %.1f deg\n", id, a);
+    if (id < 0 || id >= ROBOT_JOINT_COUNT) { fail("id out of range"); return; }
+
+    bool calib; uint8_t cid;
+    servo_calib_state(&calib, &cid);
+    if (calib && (uint8_t)id != cid) { fail("calib active on other servo"); return; }
+
+    esp_err_t e = servo_set_angle((uint8_t)id, a);
+    e == ESP_OK ? ok() : fail("set failed");
 }
 
-static void cmd_setall(int argc, char **argv) {
-    if (argc < 5) { printf("usage: setall <a0> <a1> <a2> <a3>\n"); return; }
-    float a[4];
-    for (int i = 0; i < 4; i++) a[i] = strtof(argv[i + 1], NULL);
-    esp_err_t err = servo_set_all(a[0], a[1], a[2], a[3]);
-    printf(err == ESP_OK ? "ok\n" : "setall failed\n");
+static void cmd_offset(int argc, char **argv) {
+    if (argc < 3) { fail("usage: offset <id> <deg>"); return; }
+    int id = atoi(argv[1]);
+    if (id < 0 || id >= ROBOT_JOINT_COUNT) { fail("id out of range"); return; }
+    ServoConfig c;
+    if (servo_get_config((uint8_t)id, &c) != ESP_OK) { fail("get config failed"); return; }
+    c.offset = strtof(argv[2], NULL);
+    servo_set_config((uint8_t)id, &c) == ESP_OK ? ok() : fail("invalid offset");
+}
+
+static void cmd_direction(int argc, char **argv) {
+    if (argc < 3) { fail("usage: direction <id> <-1|1>"); return; }
+    int id = atoi(argv[1]);
+    int d = atoi(argv[2]);
+    if (id < 0 || id >= ROBOT_JOINT_COUNT) { fail("id out of range"); return; }
+    if (d != 1 && d != -1) { fail("direction must be -1 or 1"); return; }
+    ServoConfig c;
+    if (servo_get_config((uint8_t)id, &c) != ESP_OK) { fail("get config failed"); return; }
+    c.direction = (int8_t)d;
+    servo_set_config((uint8_t)id, &c) == ESP_OK ? ok() : fail("invalid direction");
+}
+
+static void cmd_limit(int argc, char **argv) {
+    if (argc < 4) { fail("usage: limit <id> <min> <max>"); return; }
+    int id = atoi(argv[1]);
+    if (id < 0 || id >= ROBOT_JOINT_COUNT) { fail("id out of range"); return; }
+    ServoConfig c;
+    if (servo_get_config((uint8_t)id, &c) != ESP_OK) { fail("get config failed"); return; }
+    c.min_angle = strtof(argv[2], NULL);
+    c.max_angle = strtof(argv[3], NULL);
+    servo_set_config((uint8_t)id, &c) == ESP_OK ? ok() : fail("invalid limits");
+}
+
+static void cmd_calib(int argc, char **argv) {
+    if (argc < 2) { fail("usage: calib enter <id> | step <id> <deg> | exit"); return; }
+
+    if (strcmp(argv[1], "enter") == 0) {
+        if (argc < 3) { fail("usage: calib enter <id>"); return; }
+        int id = atoi(argv[2]);
+        if (id < 0 || id >= ROBOT_JOINT_COUNT) { fail("id out of range"); return; }
+        servo_calib_enter((uint8_t)id) == ESP_OK ? ok() : fail("calib enter failed");
+    } else if (strcmp(argv[1], "step") == 0) {
+        if (argc < 4) { fail("usage: calib step <id> <deg>"); return; }
+        int id = atoi(argv[2]);
+        if (id < 0 || id >= ROBOT_JOINT_COUNT) { fail("id out of range"); return; }
+        esp_err_t e = servo_calib_step((uint8_t)id, strtof(argv[3], NULL));
+        e == ESP_OK ? ok() : fail("invalid state (not in calib on this servo)");
+    } else if (strcmp(argv[1], "exit") == 0) {
+        servo_calib_exit() == ESP_OK ? ok() : fail("calib exit failed");
+    } else {
+        fail("usage: calib enter <id> | step <id> <deg> | exit");
+    }
+}
+
+static void cmd_save(int argc, char **argv) {
+    (void)argc; (void)argv;
+    robot_config_save() == ESP_OK ? ok() : fail("save failed");
+}
+
+static void cmd_load(int argc, char **argv) {
+    (void)argc; (void)argv;
+    robot_config_load() == ESP_OK ? ok() : fail("load failed (keeping current)");
+}
+
+static void cmd_reset(int argc, char **argv) {
+    (void)argc; (void)argv;
+    robot_config_reset() == ESP_OK ? ok() : fail("reset failed");
+}
+
+static void cmd_status(int argc, char **argv) {
+    (void)argc; (void)argv;
+    bool calib; uint8_t cid;
+    servo_calib_state(&calib, &cid);
+    printf("calib: %s\n", calib ? "active" : "inactive");
+    if (calib) printf("  on servo %d\n", cid);
+    for (int i = 0; i < ROBOT_JOINT_COUNT; i++) {
+        float cur;
+        if (servo_get_current((uint8_t)i, &cur) == ESP_OK) {
+            printf("servo %d: commanded=%.1f deg\n", i, cur);
+        }
+    }
+}
+
+static void cmd_config(int argc, char **argv) {
+    (void)argc; (void)argv;
+    ServoConfig cfgs[ROBOT_JOINT_COUNT];
+    servo_get_all_config(cfgs);
+    for (int i = 0; i < ROBOT_JOINT_COUNT; i++) {
+        ServoConfig *c = &cfgs[i];
+        printf("servo %d: ch=%u center=%.1f offset=%.1f dir=%d "
+               "min=%.1f max=%.1f speed=%.1f pulse=%u..%u\n",
+               i, c->channel, (double)c->center_angle, (double)c->offset, c->direction,
+               (double)c->min_angle, (double)c->max_angle, (double)c->max_speed,
+               c->min_pulse_us, c->max_pulse_us);
+    }
+    float sp;
+    servo_get_motion_speed(&sp);
+    printf("motion_speed=%.2f\n", (double)sp);
 }
 
 static void cmd_enable(int argc, char **argv) {
-    if (argc < 2) { printf("usage: enable <id>\n"); return; }
-    esp_err_t err = servo_enable((uint8_t)atoi(argv[1]));
-    printf(err == ESP_OK ? "ok\n" : "enable failed\n");
+    if (argc < 2) { fail("usage: enable <id>"); return; }
+    int id = atoi(argv[1]);
+    if (id < 0 || id >= ROBOT_JOINT_COUNT) { fail("id out of range"); return; }
+    servo_enable((uint8_t)id) == ESP_OK ? ok() : fail("enable failed");
 }
 
 static void cmd_disable(int argc, char **argv) {
-    if (argc < 2) { printf("usage: disable <id>\n"); return; }
-    esp_err_t err = servo_disable((uint8_t)atoi(argv[1]));
-    printf(err == ESP_OK ? "ok\n" : "disable failed\n");
+    if (argc < 2) { fail("usage: disable <id>"); return; }
+    int id = atoi(argv[1]);
+    if (id < 0 || id >= ROBOT_JOINT_COUNT) { fail("id out of range"); return; }
+    servo_disable((uint8_t)id) == ESP_OK ? ok() : fail("disable failed");
 }
 
 static void cmd_speed(int argc, char **argv) {
-    if (argc < 2) { printf("usage: speed <0..1>\n"); return; }
-    esp_err_t err = servo_set_motion_speed(strtof(argv[1], NULL));
-    printf(err == ESP_OK ? "ok\n" : "speed failed (must be 0..1)\n");
+    if (argc < 2) { fail("usage: speed <0..1>"); return; }
+    servo_set_motion_speed(strtof(argv[1], NULL)) == ESP_OK ? ok() : fail("speed must be 0..1");
 }
 
 static void cmd_sweep(int argc, char **argv) {
-    if (argc < 2) { printf("usage: sweep <id>\n"); return; }
+    if (argc < 2) { fail("usage: sweep <id>"); return; }
     int id = atoi(argv[1]);
-    if (id < 0 || id >= ROBOT_JOINT_COUNT) { printf("bad id (0..3)\n"); return; }
+    if (id < 0 || id >= ROBOT_JOINT_COUNT) { fail("id out of range"); return; }
 
     ServoConfig c;
-    if (servo_get_config((uint8_t)id, &c) != ESP_OK) { printf("get config failed\n"); return; }
+    if (servo_get_config((uint8_t)id, &c) != ESP_OK) { fail("get config failed"); return; }
 
-    printf("sweep servo %d: %.0f .. %.0f deg (demo, wait)\n", id, c.min_angle, c.max_angle);
+    printf("sweep servo %d: %.0f .. %.0f deg (demo)\n", id, (double)c.min_angle, (double)c.max_angle);
     for (int r = 0; r < 2; r++) {
         for (float a = c.min_angle; a <= c.max_angle; a += 5.0f) {
             servo_set_angle((uint8_t)id, a);
@@ -87,26 +208,23 @@ static void cmd_sweep(int argc, char **argv) {
     printf("sweep done, back to center\n");
 }
 
-static void cmd_status(int argc, char **argv) {
-    (void)argc; (void)argv;
-    for (int i = 0; i < ROBOT_JOINT_COUNT; i++) {
-        float cur;
-        if (servo_get_current((uint8_t)i, &cur) == ESP_OK) {
-            printf("servo %d: commanded=%.1f deg\n", i, cur);
-        }
-    }
-}
-
 typedef struct { const char *name; void (*fn)(int, char **); } Cmd;
 static const Cmd s_cmds[] = {
-    { "help",    cmd_help },
-    { "set",     cmd_set },
-    { "setall",  cmd_setall },
-    { "enable",  cmd_enable },
-    { "disable", cmd_disable },
-    { "speed",   cmd_speed },
-    { "sweep",   cmd_sweep },
-    { "status",  cmd_status },
+    { "help",      cmd_help },
+    { "servo",     cmd_servo },
+    { "offset",    cmd_offset },
+    { "direction", cmd_direction },
+    { "limit",     cmd_limit },
+    { "calib",     cmd_calib },
+    { "save",      cmd_save },
+    { "load",      cmd_load },
+    { "reset",     cmd_reset },
+    { "status",    cmd_status },
+    { "config",    cmd_config },
+    { "enable",    cmd_enable },
+    { "disable",   cmd_disable },
+    { "speed",     cmd_speed },
+    { "sweep",     cmd_sweep },
 };
 
 static void dispatch(char *line) {
@@ -126,13 +244,13 @@ static void dispatch(char *line) {
             return;
         }
     }
-    printf("unknown command: %s (try 'help')\n", argv[0]);
+    fail("unknown command");
 }
 
 static void input_task_fn(void *arg) {
     (void)arg;
     char line[LINE_MAX];
-    printf("\n=== dog P0 console ===\n");
+    printf("\n=== dog P1 console ===\n");
     print_help();
     for (;;) {
         printf("> ");
